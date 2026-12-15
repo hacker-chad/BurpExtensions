@@ -12,7 +12,9 @@ Gercek sunuculara istek gitmez (once sahte bir test istegiyle dogrulanir).
 from burp import (IBurpExtender, ITab, IHttpListener, IContextMenuFactory,
                   IProxyListener, IInterceptedProxyMessage, IHttpRequestResponse)
 
-from java.awt import BorderLayout, FlowLayout, Container, Window
+from java.awt import BorderLayout, FlowLayout, Container, Window, Color
+from javax.swing.border import LineBorder, MatteBorder
+from java.awt.image import BufferedImage
 from java.awt.event import MouseEvent, InputEvent
 from java.io import File, ByteArrayInputStream, ByteArrayOutputStream, BufferedInputStream
 from java.lang import Runnable, String, System, Class
@@ -23,8 +25,9 @@ from java.util import ArrayList, Arrays, Base64
 from javax.net.ssl import SSLContext, KeyManagerFactory, X509TrustManager, TrustManager
 from javax.swing import (JPanel, JButton, JLabel, JFileChooser, JMenuItem,
                          JOptionPane, SwingUtilities, BoxLayout, BorderFactory,
-                         JTabbedPane, MenuSelectionManager, AbstractButton, JFrame)
+                         JTabbedPane, MenuSelectionManager, AbstractButton, JFrame, JCheckBox)
 from javax.swing.text import JTextComponent
+from javax.swing import JMenu, JPopupMenu, JComboBox, JDialog
 from javax.swing.filechooser import FileNameExtensionFilter
 from jarray import array, zeros
 
@@ -545,8 +548,14 @@ def close_popups():
         pass
     for w in Window.getWindows():
         try:
-            if w.isShowing() and "Popup" in cls_name(w):
+            if not w.isShowing():
+                continue
+            if "Popup" in cls_name(w):
                 w.setVisible(False)
+                continue
+            for c in all_components(w, 20000):
+                if isinstance(c, JPopupMenu) and c.isShowing():
+                    c.setVisible(False)
         except Exception:
             pass
 
@@ -703,6 +712,315 @@ def is_empty_got(got):
     return req is None or len(req) == 0
 
 
+# ------------------------------------------------------------ sekme gruplari
+
+def color_hex(c):
+    return u"#%02x%02x%02x" % (c.getRed(), c.getGreen(), c.getBlue()) if c is not None else None
+
+
+def color_sat(c):
+    hsb = Color.RGBtoHSB(c.getRed(), c.getGreen(), c.getBlue(), None)
+    return hsb[1], hsb[2]
+
+
+def color_name(c):
+    if c is None:
+        return None
+    h, sat, bri = Color.RGBtoHSB(c.getRed(), c.getGreen(), c.getBlue(), None)
+    if sat < 0.2:
+        return u"gri"
+    deg = h * 360
+    for lim, name in ((15, u"k\u0131rm\u0131z\u0131"), (40, u"turuncu"), (65, u"sar\u0131"),
+                      (165, u"ye\u015fil"), (200, u"camg\u00f6be\u011fi"), (255, u"mavi"),
+                      (290, u"mor"), (340, u"pembe"), (361, u"k\u0131rm\u0131z\u0131")):
+        if deg < lim:
+            return name
+    return None
+
+
+def colors_in(comp):
+    """Bilesen agacindaki belirgin (doygun) renkler: arka plan ve kenarlik renkleri."""
+    out = []
+    if comp is None:
+        return out
+    for c in all_components(comp, 300):
+        try:
+            if c.isOpaque() or c.equals(comp):
+                out.append(c.getBackground())
+        except Exception:
+            pass
+        try:
+            b = c.getBorder()
+            if isinstance(b, LineBorder):
+                out.append(b.getLineColor())
+            elif isinstance(b, MatteBorder) and b.getMatteColor() is not None:
+                out.append(b.getMatteColor())
+        except Exception:
+            pass
+    return [x for x in out if x is not None]
+
+
+def main_color(comp, extra=None):
+    cands = colors_in(comp)
+    if extra is not None:
+        cands.append(extra)
+    best, score = None, 0.25
+    for c in cands:
+        sat, bri = color_sat(c)
+        if sat > score and bri > 0.2:
+            best, score = c, sat
+    return best
+
+
+def similar(a, b):
+    if a is None or b is None:
+        return False
+    return (abs(a.getRed() - b.getRed()) + abs(a.getGreen() - b.getGreen()) +
+            abs(a.getBlue() - b.getBlue())) < 90
+
+
+def scan_tabs(pane):
+    """Her sekme icin: baslik, grup basligi mi, grup adi/sekme sayisi, renk."""
+    out = []
+    for i in range(pane.getTabCount()):
+        tc = None
+        try:
+            tc = pane.getTabComponentAt(i)
+        except Exception:
+            pass
+        texts = []
+        if tc is not None:
+            collect_texts(tc, texts)
+        texts = [t for t in texts if t not in SKIP_TITLES]
+        nums = [t for t in texts if t.isdigit()]
+        words = [t for t in texts if not t.isdigit()]
+        bg = None
+        try:
+            bg = pane.getBackgroundAt(i)
+        except Exception:
+            pass
+        info = {"i": i, "title": tab_title(pane, i), "texts": texts,
+                "cls": cls_name(tc) if tc is not None else u"-",
+                "color": main_color(tc, bg), "header": False}
+        if len(texts) >= 2 and nums and words:
+            info["header"] = True
+            info["name"] = words[0]
+            info["count"] = int(nums[0])
+        out.append(info)
+    return out
+
+
+def click_tab(pane, i):
+    """Sekmeye kullanici gibi sol tiklar (grup ac/kapa icin)."""
+    tc = None
+    try:
+        tc = pane.getTabComponentAt(i)
+    except Exception:
+        pass
+    if tc is not None and click_like_user(tc):
+        return
+    r = pane.getBoundsAt(i)
+    now = System.currentTimeMillis()
+    x, y = r.x + r.width // 2, r.y + r.height // 2
+    for eid, mods in ((MouseEvent.MOUSE_PRESSED, InputEvent.BUTTON1_DOWN_MASK),
+                      (MouseEvent.MOUSE_RELEASED, 0), (MouseEvent.MOUSE_CLICKED, 0)):
+        pane.dispatchEvent(MouseEvent(pane, eid, now, mods, x, y, 1, False, MouseEvent.BUTTON1))
+
+
+def group_members(scan):
+    """index -> (grup adi, renk). Grup basligindan sonraki 'count' sekme o gruptadir."""
+    m = {}
+    k = 0
+    while k < len(scan):
+        t = scan[k]
+        if t["header"]:
+            n, j = t["count"], k + 1
+            while n > 0 and j < len(scan) and not scan[j]["header"]:
+                m[scan[j]["i"]] = (t["name"], t["color"])
+                n -= 1
+                j += 1
+            k = j
+        else:
+            k += 1
+    return m
+
+
+def looks_collapsed(scan, k):
+    """Basligin hemen arkasindaki sekmeler grup rengini tasimiyorsa grup kapali olabilir."""
+    t = scan[k]
+    nxt = scan[k + 1:k + 1 + t["count"]]
+    if len(nxt) < t["count"] or any(x["header"] for x in nxt):
+        return True
+    if t["color"] is None:
+        return None   # bilinmiyor
+    return not all(similar(x["color"], t["color"]) for x in nxt)
+
+
+# --------------------------------------------- grup olusturma (menu otomasyonu)
+
+COLOR_WORDS = {
+    u"red": [u"red", u"k\u0131rm\u0131z\u0131"], u"orange": [u"orange", u"turuncu"],
+    u"yellow": [u"yellow", u"sar\u0131"], u"green": [u"green", u"ye\u015fil"],
+    u"cyan": [u"cyan", u"teal", u"turquoise", u"camg\u00f6be\u011fi"], u"blue": [u"blue", u"mavi"],
+    u"purple": [u"purple", u"magenta", u"violet", u"mor"], u"pink": [u"pink", u"pembe"],
+    u"gray": [u"gray", u"grey", u"gri"]}
+
+
+def english_color(c):
+    if c is None:
+        return None
+    h, sat, bri = Color.RGBtoHSB(c.getRed(), c.getGreen(), c.getBlue(), None)
+    if sat < 0.2:
+        return u"gray"
+    deg = h * 360
+    for lim, name in ((15, u"red"), (40, u"orange"), (65, u"yellow"), (165, u"green"),
+                      (200, u"cyan"), (255, u"blue"), (290, u"purple"), (340, u"pink"), (361, u"red")):
+        if deg < lim:
+            return name
+    return None
+
+
+def find_popup(pane=None):
+    found = []
+    for w in Window.getWindows():
+        try:
+            if not w.isShowing():
+                continue
+            for c in all_components(w, 20000):
+                if isinstance(c, JPopupMenu) and c.isShowing():
+                    found.append(c)
+        except Exception:
+            pass
+    if pane is not None:
+        for c in found:
+            inv = c.getInvoker()
+            if inv is not None and (inv.equals(pane) or SwingUtilities.isDescendingFrom(inv, pane)):
+                return c
+        # invoker baska bir bilesense: icinde grup ogesi olan menuyu kabul et
+        for c in found:
+            try:
+                txt = u" ".join(t for _, t, _ in walk_menu(c, [])).lower()
+                if "group" in txt or "grup" in txt:
+                    return c
+            except Exception:
+                pass
+        # sekme menusu degil (or. duzenleyici menusu): kapat, kullanma
+        for c in found:
+            try:
+                c.setVisible(False)
+            except Exception:
+                pass
+        return None
+    return found[0] if found else None
+
+
+def walk_menu(menu, out, parent_text=u""):
+    kids = menu.getMenuComponents() if isinstance(menu, JMenu) else menu.getComponents()
+    for k in kids:
+        if isinstance(k, JMenuItem):
+            t = unicode(k.getText() or u"").strip()
+            out.append((k, t, parent_text))
+            if isinstance(k, JMenu):
+                walk_menu(k, out, t)
+    return out
+
+
+def showing_windows():
+    return [w for w in Window.getWindows() if w.isShowing()]
+
+
+def find_button(root, words):
+    for c in all_components(root, 3000):
+        if isinstance(c, AbstractButton) and c.isShowing():
+            t = unicode(c.getText() or u"").strip().lower()
+            if t in words:
+                return c
+    return None
+
+
+def rendered_color(c):
+    """Bileseni goruntuye cizer, en belirgin (doygun) rengi dondurur."""
+    try:
+        w, h = c.getWidth(), c.getHeight()
+        if w <= 0 or h <= 0:
+            return None
+        img = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        g = img.createGraphics()
+        try:
+            c.paint(g)
+        finally:
+            g.dispose()
+        best, bs = None, -1
+        for y in range(h):
+            for x in range(w):
+                argb = img.getRGB(x, y)
+                if ((argb >> 24) & 0xff) < 200:
+                    continue
+                col = Color(argb & 0xffffff)
+                sat, bri = color_sat(col)
+                if bri > 0.15 and sat > bs:
+                    best, bs = col, sat
+        return best
+    except Exception:
+        return None
+
+
+def pick_color(dlg, hexcol):
+    """Dialogta grup rengini secer. Basarili ise True."""
+    if not hexcol:
+        return False
+    target = Color.decode(hexcol)
+    words = COLOR_WORDS.get(english_color(target), [])
+    comps = [c for c in all_components(dlg, 3000) if c.isShowing()]
+    for c in comps:
+        if isinstance(c, JComboBox):
+            for i in range(c.getItemCount()):
+                t = unicode(c.getItemAt(i)).lower()
+                if any(w in t for w in words):
+                    c.setSelectedIndex(i)
+                    return True
+    for c in comps:
+        if isinstance(c, AbstractButton):
+            t = unicode(c.getText() or u"").lower()
+            if t and any(w == t or w in t.split() for w in words):
+                c.doClick()
+                return True
+    # Renk paleti: ayni turden, yazisiz, kucuk kardes bilesenler (Burp'te 15 adet 11x17 kutu).
+    # Renkleri bilesenin kendisi cizildiginden, her kutuyu goruntuye cizip pikselden okuyoruz.
+    best, bestd = None, None
+    for parent in comps:
+        if not isinstance(parent, Container):
+            continue
+        kids = [k for k in parent.getComponents() if k.isShowing()]
+        if len(kids) < 6 or len(set(cls_name(k) for k in kids)) != 1:
+            continue
+        if any(isinstance(k, (AbstractButton, JTextComponent, JLabel)) or k.getWidth() > 30 or
+               k.getHeight() > 30 for k in kids):
+            continue
+        tsat = color_sat(target)[0]
+        th = Color.RGBtoHSB(target.getRed(), target.getGreen(), target.getBlue(), None)[0]
+        for k in kids:
+            col = rendered_color(k)
+            if col is None:
+                continue
+            h, sat, bri = Color.RGBtoHSB(col.getRed(), col.getGreen(), col.getBlue(), None)
+            if tsat < 0.2:
+                d = sat
+            else:
+                dh = abs(h - th)
+                d = min(dh, 1 - dh) * 4 + (0.5 if sat < 0.2 else 0)
+            if bestd is None or d < bestd:
+                best, bestd = k, d
+        if best is not None:
+            break
+    if best is not None and not isinstance(best, AbstractButton):
+        return click_like_user(best, 0)
+    if best is not None:
+        best.doClick()
+        return True
+    return False
+
+
 def drop_key(obj, key):
     if isinstance(obj, dict):
         obj.pop(key, None)
@@ -754,6 +1072,10 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
         row.add(self._btnExport)
         row.add(self._btnImport)
         box.add(row)
+        rowh = JPanel(FlowLayout(FlowLayout.LEFT))
+        self._chkHistory = JCheckBox(u"HTTP History'yi dahil et (export ve import)", True)
+        rowh.add(self._chkHistory)
+        box.add(rowh)
         row2 = JPanel(FlowLayout(FlowLayout.LEFT))
         self._status = JLabel(u"Haz\u0131r.")
         row2.add(self._status)
@@ -906,24 +1228,38 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
         ui_wait(lambda: holder.__setitem__(0, locate_bar(src)))
         if holder[0] is None:
             log(u"%s: sekme yap\u0131s\u0131 tan\u0131namad\u0131, yaln\u0131zca a\u00e7\u0131k olan sekme al\u0131nd\u0131." % tool_name)
-            res["items"] = [] if is_empty_got(got0) else [(None, got0)]
+            res["items"] = [] if is_empty_got(got0) else [(None, got0, None)]
             return res
         res["bar"] = True
         pane, path, cls = holder[0]
-        info = [0, 0, []]
 
-        def get_info():
-            info[0] = pane.getTabCount()
-            info[1] = pane.getSelectedIndex()
-            info[2] = [tab_title(pane, i) for i in range(info[0])]
-        ui_wait(get_info)
-        count, orig, titles = info
+        orig_comp = [None]
+        ui_wait(lambda: orig_comp.__setitem__(0, pane.getSelectedComponent()))
+
+        # Gruplar: Burp kapali gruptaki sekmeleri de sekme listesinde tutuyor (yalnizca gizliyor),
+        # bu yuzden gruplari acip kapamaya gerek yok; hicbir grup basligina tiklanmaz.
+        opened = []
+        unresolved = []
+        sc = [None]
+        ui_wait(lambda: sc.__setitem__(0, scan_tabs(pane)))
+        scan = sc[0]
+        members = group_members(scan)
+        self._write_tab_dump(tool_name, scan, members, opened, unresolved)
+        groups = []
+        for t in scan:
+            if t["header"]:
+                groups.append({"name": t["name"], "color": color_hex(t["color"]),
+                               "color_name": color_name(t["color"]), "count": t["count"]})
+        res["groups"] = groups
+        for g in unresolved:
+            log(u"%s: '%s' grubu a\u00e7\u0131lamad\u0131, i\u00e7indeki sekmeler eksik olabilir. "
+                u"Grubu elle a\u00e7\u0131p tekrar export et." % (tool_name, g))
 
         items = []
         try:
-            for i in range(count):
-                title = titles[i]
-                if title in SKIP_TITLES:
+            for t in scan:
+                i, title = t["i"], t["title"]
+                if t["header"] or title in SKIP_TITLES:
                     continue
                 ui_wait(lambda i=i: pane.setSelectedIndex(i))
                 time.sleep(0.25)
@@ -931,43 +1267,77 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
 
                 def find(i=i):
                     page = pane.getComponentAt(i)
-                    t = follow_path(page, path) if path is not None else None
-                    if t is None or not t.isShowing() or cls_name(t) != cls:
-                        t = largest_showing_of_class(page, cls)
-                    target[0] = t
+                    tt = follow_path(page, path) if path is not None else None
+                    if tt is None or not tt.isShowing() or cls_name(tt) != cls:
+                        tt = largest_showing_of_class(page, cls)
+                    target[0] = tt
                 ui_wait(find)
                 got = self._probe(target[0], tool_flag) if target[0] is not None else None
                 if got is None:
-                    # bir kez daha, biraz bekleyip dene (sekme gec cizilmis olabilir)
                     time.sleep(0.4)
                     ui_wait(find)
                     if target[0] is not None:
                         got = self._probe(target[0], tool_flag)
                 if got and not is_empty_got(got):
-                    items.append((title, got))
-                elif got:
-                    pass   # bos sekme, atla
-                else:
+                    items.append((title, got, members.get(i)))
+                elif not got:
                     log(u"%s: '%s' sekmesi okunamad\u0131." % (tool_name, title or i + 1))
-                self._status_async(u"%s sekmeleri okunuyor: %d / %d" % (tool_name, i + 1, count))
+                self._status_async(u"%s sekmeleri okunuyor: %d / %d" % (tool_name, i + 1, len(scan)))
         finally:
             ui_wait(close_popups)
+            # bizim actigimiz gruplari yeniden kapat
+            for name in opened:
+                sc = [None]
+                ui_wait(lambda: sc.__setitem__(0, scan_tabs(pane)))
+                h = next((t for t in sc[0] if t["header"] and t["name"] == name), None)
+                if h is not None:
+                    ui_wait(lambda: click_tab(pane, h["i"]))
+                    time.sleep(0.4)
             try:
-                ui_wait(lambda: pane.setSelectedIndex(orig))
+                def restore():
+                    idx = pane.indexOfComponent(orig_comp[0]) if orig_comp[0] is not None else -1
+                    if idx >= 0:
+                        pane.setSelectedIndex(idx)
+                ui_wait(restore)
             except Exception:
                 pass
         res["items"] = items
         return res
 
+    def _write_tab_dump(self, tool_name, scan, members, opened, unresolved):
+        """Sekme yapisini dosyaya yazar (istek/yanit icerigi yok). Sorun giderme icin."""
+        try:
+            lines = ["%s sekmeleri - Burp %s" % (tool_name, " ".join(self._callbacks.getBurpVersion())),
+                     "acilan gruplar: %s" % safe_ascii(u", ".join(opened)),
+                     "acilamayan gruplar: %s" % safe_ascii(u", ".join(unresolved)), ""]
+            for t in scan:
+                g = members.get(t["i"])
+                lines.append("%3d %s cls=%s renk=%s texts=%s%s%s" % (
+                    t["i"], "GRUP" if t["header"] else "    ", t["cls"], color_hex(t["color"]),
+                    safe_ascii(u" | ".join(t["texts"])),
+                    (" sayi=%d" % t["count"]) if t["header"] else "",
+                    (" -> grup=%s" % safe_ascii(g[0])) if g else ""))
+            f = open(File(System.getProperty("user.home"),
+                          "session_backup_tabs_%s.txt" % tool_name.lower()).getAbsolutePath(), "w")
+            try:
+                f.write("\n".join(lines))
+            finally:
+                f.close()
+        except Exception:
+            traceback.print_exc()
+
     # ------------------------------------------------------------- export
 
     def _ser(self, service, request, response, comment=None, highlight=None,
-             caption=None, offsets=None):
+             caption=None, offsets=None, group=None):
         return {"host": service.getHost(), "port": service.getPort(),
                 "protocol": service.getProtocol(),
                 "request": b64e(request), "response": b64e(response),
                 "comment": comment, "highlight": highlight, "caption": caption,
-                "offsets": offsets or []}
+                "offsets": offsets or [],
+                "group": group[0] if group else None,
+                "group_color": color_hex(group[1]) if group else None,
+                "group_color_name": color_name(group[1]) if group else None}
 
     def _strip_markers(self, request):
         data = list(request)
@@ -1018,11 +1388,11 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
                 EXT_NAME, JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION:
             return
         self._set_busy(u"Export ediliyor...")
-        t = threading.Thread(target=self._do_export, args=(path,))
+        t = threading.Thread(target=self._do_export, args=(path, self._chkHistory.isSelected()))
         t.daemon = True
         t.start()
 
-    def _do_export(self, path):
+    def _do_export(self, path, with_history=True):
         log = []
         try:
             # 1) Repeater ve Intruder sekmeleri
@@ -1040,8 +1410,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
 
             repeater, used = [], {}
             if rep["items"]:
-                for n, (title, (svc, req, resp)) in enumerate(rep["items"], 1):
-                    repeater.append(self._ser(svc, req, resp, caption=self._unique(title, used, n)))
+                for n, (title, (svc, req, resp), grp) in enumerate(rep["items"], 1):
+                    repeater.append(self._ser(svc, req, resp, caption=self._unique(title, used, n), group=grp))
             if not rep["bar"]:
                 # sekmeler okunamadiysa Send ile yakalananlari da ekle
                 with self._lock:
@@ -1054,14 +1424,15 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
                         repeater.append(self._ser(svc, req, resp))
 
             intruder, used = [], {}
-            for n, (title, (svc, req, resp)) in enumerate(intr["items"] or [], 1):
+            for n, (title, (svc, req, resp), grp) in enumerate(intr["items"] or [], 1):
                 req2, offs = self._strip_markers(req)
-                intruder.append(self._ser(svc, req2, resp, caption=self._unique(title, used, n), offsets=offs))
+                intruder.append(self._ser(svc, req2, resp, caption=self._unique(title, used, n),
+                                          offsets=offs, group=grp))
 
             # 2) HTTP history ve Site map
             self._status_async(u"HTTP history ve Site map okunuyor...")
             history = []
-            for it in self._callbacks.getProxyHistory():
+            for it in (self._callbacks.getProxyHistory() if with_history else []):
                 if it.getRequest() is not None:
                     history.append(self._ser(it.getHttpService(), it.getRequest(), it.getResponse(),
                                              it.getComment(), it.getHighlight()))
@@ -1076,7 +1447,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
 
             data = {"format": FILE_FORMAT, "version": FILE_VERSION, "created": int(time.time()),
                     "history": history, "site_map": site, "repeater": repeater,
-                    "intruder": intruder, "settings": settings}
+                    "intruder": intruder, "settings": settings,
+                    "groups": {"repeater": rep.get("groups") or [], "intruder": intr.get("groups") or []}}
             self._status_async(u"Dosya yaz\u0131l\u0131yor...")
             f = gzip.open(path, "wb")
             try:
@@ -1084,10 +1456,15 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
             finally:
                 f.close()
 
-            msg = (u"Export tamam:\n%s\n\nRepeater sekmesi: %d\nIntruder sekmesi: %d\nHTTP history: %d\n"
+            msg = (u"Export tamam:\n%s\n\nRepeater sekmesi: %d\nIntruder sekmesi: %d\nHTTP history: %s\n"
                    u"Site map: %d\nScope / Proxy ayarlar\u0131: %s"
-                   % (path, len(repeater), len(intruder), len(history), len(site),
+                   % (path, len(repeater), len(intruder),
+                      len(history) if with_history else u"dahil edilmedi", len(site),
                       u"var" if settings else u"yok"))
+            glist = (rep.get("groups") or []) + (intr.get("groups") or [])
+            if glist:
+                msg += u"\nGruplar: " + u", ".join(u"%s (%s)" % (g["name"], g["color_name"] or u"renk yok")
+                                                  for g in glist)
             if log:
                 msg += u"\n\nNotlar:\n- " + u"\n- ".join(log[:15])
             if dump:
@@ -1115,8 +1492,9 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
         if chooser.showOpenDialog(self._panel) != JFileChooser.APPROVE_OPTION:
             return
         path = chooser.getSelectedFile().getAbsolutePath()
-        self._set_busy(u"Import ediliyor...")
-        t = threading.Thread(target=self._do_import, args=(path,))
+        self._frame = SwingUtilities.getWindowAncestor(self._panel)
+        self._set_busy(u"Import ediliyor... (bitene kadar fare ve klavyeye dokunma)")
+        t = threading.Thread(target=self._do_import, args=(path, self._chkHistory.isSelected()))
         t.daemon = True
         t.start()
 
@@ -1143,7 +1521,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
             log(u"Y\u00fcklenemeyen ayarlar: %s" % u", ".join(bad))
         return u"%d b\u00f6l\u00fcm y\u00fcklendi" % ok
 
-    def _do_import(self, path):
+    def _do_import(self, path, with_history=True):
         log = []
         try:
             data = self._read_file(path)
@@ -1165,7 +1543,9 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
 
             # 2) HTTP history (ayarlardan once: match & replace kurallari kayitlari degistirmesin)
             hist_msg = u"0"
-            if hist:
+            if hist and not with_history:
+                hist_msg = u"atland\u0131 (dosyada %d kay\u0131t var)" % len(hist)
+            elif hist:
                 failed = []
                 try:
                     ok, failed = self._import_history(hist)
@@ -1189,11 +1569,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
             # 4) Repeater ve Intruder sekmeleri
             rep = [e for e in rep if e["request"] is not None and len(e["request"]) > 0]
             intr = [e for e in intr if e["request"] is not None and len(e["request"]) > 0]
-            for i, e in enumerate(rep):
-                svc = e["service"]
-                self._callbacks.sendToRepeater(svc.getHost(), svc.getPort(),
-                                               svc.getProtocol().lower() == "https",
-                                               e["request"], e["caption"] or u"Imp #%d" % (i + 1))
+            group_status = self._send_repeater(rep, log.append)
             for e in intr:
                 svc = e["service"]
                 https = svc.getProtocol().lower() == "https"
@@ -1208,6 +1584,10 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
             msg = (u"Import tamam.\n\nRepeater sekmesi: %d\nIntruder sekmesi: %d\nHTTP history: %s\n"
                    u"Site map: %d\nScope / Proxy ayarlar\u0131: %s"
                    % (len(rep), len(intr), hist_msg, len(site), settings_msg))
+            if group_status:
+                msg += u"\n\nRepeater gruplar\u0131:"
+                for gn, (cn, hx, cnt, st) in group_status:
+                    msg += u"\n  \u2022 %s \u2014 %s %s \u2014 %d sekme \u2014 %s" % (gn, cn or u"", hx or u"", cnt, st)
             if log:
                 msg += u"\n\nNotlar:\n- " + u"\n- ".join(log[:15])
             self._done(msg)
@@ -1315,7 +1695,9 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
                     "service": self._helpers.buildHttpService(d["host"], int(d["port"]), d["protocol"]),
                     "request": req, "response": b64d(d.get("response")),
                     "comment": d.get("comment"), "highlight": d.get("highlight"),
-                    "caption": d.get("caption"), "offsets": d.get("offsets") or []})
+                    "caption": d.get("caption"), "offsets": d.get("offsets") or [],
+                    "group": d.get("group"), "group_color": d.get("group_color"),
+                    "group_color_name": d.get("group_color_name")})
             except Exception:
                 traceback.print_exc()
         return out
@@ -1520,3 +1902,371 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IPro
                     traceback.print_exc()
             server.stop()
 
+    # ------------------------------------------------ import: Repeater + gruplar
+
+    def _send_one(self, e, caption):
+        svc = e["service"]
+        self._callbacks.sendToRepeater(svc.getHost(), svc.getPort(),
+                                       svc.getProtocol().lower() == "https", e["request"], caption)
+
+    def _pages(self, pane):
+        r = [set()]
+
+        def get():
+            r[0] = set(System.identityHashCode(pane.getComponentAt(i)) for i in range(pane.getTabCount()))
+        ui_wait(get)
+        return r[0]
+
+    def _new_tab_page(self, pane, before):
+        """sendToRepeater sonrasi eklenen sekmenin sayfa bilesenini dondurur (oncekilerle farka bakar)."""
+        for _ in range(30):
+            time.sleep(0.15)
+            res = [None]
+
+            def look():
+                for t in scan_tabs(pane):
+                    if t["header"] or t["title"] in SKIP_TITLES:
+                        continue
+                    c = pane.getComponentAt(t["i"])
+                    if System.identityHashCode(c) not in before:
+                        res[0] = c
+            ui_wait(look)
+            if res[0] is not None:
+                return res[0]
+        return None
+
+    def _tab_count(self, pane):
+        n = [0]
+        ui_wait(lambda: n.__setitem__(0, pane.getTabCount()))
+        return n[0]
+
+    def _repeater_pane(self):
+        if not self._nav_to("Repeater"):
+            return None
+        first = self._probe_any(self._main_root(), self._callbacks.TOOL_REPEATER)
+        if first is None:
+            return None
+        h = [None]
+        ui_wait(lambda: h.__setitem__(0, locate_bar(first[0])))
+        return h[0][0] if h[0] else None
+
+    def _tab_menu(self, pane, page):
+        """Sekmede sag tik menusunu acar, menu ogelerini dondurur."""
+        targets = [None]
+
+        def select():
+            close_popups()
+            idx = pane.indexOfComponent(page)
+            if idx >= 0:
+                pane.setSelectedIndex(idx)
+        ui_wait(select)
+        time.sleep(0.4)
+
+        def prep():
+            close_popups()
+            idx = pane.indexOfComponent(page)
+            if idx < 0:
+                return
+            tc = pane.getTabComponentAt(idx)
+            lst = []
+            if tc is not None:
+                lst.append(tc)
+                lst += [c for c in all_components(tc, 50) if isinstance(c, JLabel)]
+            targets[0] = (idx, lst)
+        ui_wait(prep)
+        if not targets[0]:
+            return None
+        idx, lst = targets[0]
+        for t in lst:
+            for eid in (MouseEvent.MOUSE_PRESSED, MouseEvent.MOUSE_RELEASED):
+                ui_wait(lambda: fire_popup(t, eid))
+                time.sleep(0.3)
+                pop = [None]
+                ui_wait(lambda: pop.__setitem__(0, find_popup(pane)))
+                if pop[0] is not None:
+                    items = []
+                    ui_wait(lambda: walk_menu(pop[0], items))
+                    return items
+        # tab bileseni yoksa sekme alanina sag tik
+        def fire_pane():
+            r = pane.getBoundsAt(idx)
+            pane.dispatchEvent(MouseEvent(pane, MouseEvent.MOUSE_PRESSED, System.currentTimeMillis(),
+                                          InputEvent.BUTTON3_DOWN_MASK, r.x + r.width // 2,
+                                          r.y + r.height // 2, 1, True, MouseEvent.BUTTON3))
+        ui_wait(fire_pane)
+        time.sleep(0.3)
+        pop = [None]
+        ui_wait(lambda: pop.__setitem__(0, find_popup(pane)))
+        if pop[0] is None:
+            return None
+        items = []
+        ui_wait(lambda: walk_menu(pop[0], items))
+        return items
+
+    def _group_exists(self, pane, name):
+        r = [False]
+        ui_wait(lambda: r.__setitem__(0, any(t["header"] and t["name"] == name for t in scan_tabs(pane))))
+        return r[0]
+
+    def _in_group(self, pane, page, name):
+        r = [False]
+
+        def chk():
+            idx = pane.indexOfComponent(page)
+            g = group_members(scan_tabs(pane)).get(idx)
+            r[0] = bool(g and g[0] == name)
+        ui_wait(chk)
+        return r[0]
+
+    def _dump_group_ui(self, items, dlg, reason, fname="session_backup_group_dump.txt"):
+        try:
+            lines = ["Grup olusturma basarisiz: %s" % safe_ascii(reason),
+                     "Burp: %s" % " ".join(self._callbacks.getBurpVersion()), "", "== Sekme menusu =="]
+            for it, t, par in (items or []):
+                lines.append("  %s%s  [%s]" % ((safe_ascii(par) + " > ") if par else "", safe_ascii(t),
+                                                cls_name(it)))
+            if dlg is not None:
+                lines += ["", "== Dialog =="]
+                for c in all_components(dlg, 3000):
+                    lines.append("  " + self._describe(c))
+            f = open(File(System.getProperty("user.home"), fname).getAbsolutePath(), "w")
+            try:
+                f.write("\n".join(lines))
+            finally:
+                f.close()
+        except Exception:
+            traceback.print_exc()
+
+    def _create_group(self, pane, page, name, hexcol, log):
+        items = self._tab_menu(pane, page)
+        if not items:
+            ui_wait(close_popups)
+            self._dump_group_ui(None, None, "sekme menusu acilmadi")
+            return False
+        create = None
+        for it, t, par in items:
+            tl, pl = t.lower(), par.lower()
+            if isinstance(it, JMenu):
+                continue
+            if ("new" in tl or "create" in tl or "yeni" in tl) and ("group" in tl or "group" in pl or "grup" in tl or "grup" in pl):
+                create = it
+                break
+        if create is None:
+            ui_wait(close_popups)
+            self._dump_group_ui(items, None, "menude grup olusturma ogesi yok")
+            return False
+        before = set(System.identityHashCode(w) for w in showing_windows())
+        on_ui(lambda: create.doClick())
+        dlg = None
+        for _ in range(45):
+            time.sleep(0.15)
+            for w in showing_windows():
+                if System.identityHashCode(w) not in before and isinstance(w, (JDialog, Window)):
+                    if any(isinstance(c, JTextComponent) and c.isEditable() for c in all_components(w, 3000)):
+                        dlg = w
+                        break
+            if dlg is not None:
+                break
+        ui_wait(close_popups)
+        if dlg is None:
+            if self._group_exists(pane, name):
+                return True
+            self._dump_group_ui(items, None, "grup dialogu acilmadi")
+            return False
+        st = {"ok": None, "color": False}
+
+        def fill():
+            fields = [c for c in all_components(dlg, 3000)
+                      if isinstance(c, JTextComponent) and c.isEditable() and c.isShowing()]
+            fields[0].setText(name)
+            st["color"] = pick_color(dlg, hexcol)
+            st["ok"] = find_button(dlg, (u"ok", u"create", u"save", u"add", u"apply", u"done", u"tamam"))
+        ui_wait(fill)
+        if st["ok"] is None:
+            self._dump_group_ui(items, dlg, "dialogda onay butonu yok")
+            self._close_dialog(dlg)
+            return False
+        if not st["color"]:
+            self._dump_group_ui(items, dlg, "renk secilemedi (bilgi amacli)", "session_backup_group_dialog.txt")
+            log(u"'%s' grubunun rengi otomatik se\u00e7ilemedi, varsay\u0131lan renkle olu\u015fturuldu." % name)
+        okb = st["ok"]
+        on_ui(lambda: okb.doClick())
+        for _ in range(20):
+            time.sleep(0.15)
+            if not dlg.isShowing():
+                break
+        if dlg.isShowing():
+            self._dump_group_ui(items, dlg, "dialog kapanmadi")
+            self._close_dialog(dlg)
+            return False
+        for _ in range(15):
+            time.sleep(0.2)
+            if self._group_exists(pane, name) or self._in_group(pane, page, name):
+                return True
+        return False
+
+    def _close_dialog(self, dlg):
+        def do():
+            b = find_button(dlg, (u"cancel", u"iptal", u"close"))
+            if b is not None:
+                b.doClick()
+            if dlg.isShowing():
+                dlg.dispose()
+        on_ui(do)
+        time.sleep(0.3)
+
+    def _add_to_group(self, pane, page, name):
+        items = self._tab_menu(pane, page)
+        if not items:
+            ui_wait(close_popups)
+            return False
+        target = None
+        for it, t, par in items:
+            if isinstance(it, JMenu):
+                continue
+            if t == name and ("group" in par.lower() or "grup" in par.lower()):
+                target = it
+                break
+        if target is None:
+            for it, t, par in items:
+                if not isinstance(it, JMenu) and name in t and ("group" in t.lower() or "group" in par.lower()):
+                    target = it
+                    break
+        if target is None:
+            ui_wait(close_popups)
+            self._dump_group_ui(items, None, "menude '%s' grubu yok" % name)
+            return False
+        on_ui(lambda: target.doClick())
+        time.sleep(0.4)
+        ui_wait(close_popups)
+        return self._in_group(pane, page, name)
+
+    def _send_repeater(self, rep, log):
+        """Repeater sekmelerini acar, gruplari yeniden kurar. Grup ozetini dondurur."""
+        order, groups = [], {}
+        for i, e in enumerate(rep):
+            e["caption"] = e["caption"] or u"Imp #%d" % (i + 1)
+            g = e.get("group")
+            if g:
+                pre = g + u" / "
+                while e["caption"].startswith(pre) and len(e["caption"]) > len(pre):
+                    e["caption"] = e["caption"][len(pre):]
+            if g:
+                if g not in groups:
+                    groups[g] = []
+                    order.append(g)
+                groups[g].append(e)
+        for e in rep:
+            if not e.get("group"):
+                self._send_one(e, e["caption"])
+        if not groups:
+            return []
+
+        self._status_async(u"Repeater gruplar\u0131 kuruluyor... fare ve klavyeye dokunma")
+        pane = None
+        status = []
+        deferred = []
+        try:
+            for name in order:
+                ents = groups[name]
+                if pane is None:
+                    pane = self._repeater_pane()
+                    if pane is not None:
+                        time.sleep(1.0)
+                        ui_wait(close_popups)
+                first_page = None
+                if pane is not None:
+                    n = self._pages(pane)
+                    self._send_one(ents[0], ents[0]["caption"])
+                    first_page = self._new_tab_page(pane, n)
+                else:
+                    # Repeater bos olabilir: once sekmeyi ac, sonra sekme cubugunu bul
+                    self._send_one(ents[0], ents[0]["caption"])
+                    time.sleep(0.8)
+                    pane = self._repeater_pane()
+                    if pane is not None:
+                        time.sleep(1.0)
+                        ui_wait(close_popups)
+                if pane is not None and first_page is None:
+                    first_page = self._page_by_title(pane, ents[0]["caption"])
+                if self._try_create(pane, first_page, name, ents, log):
+                    status.append(self._fill_group(pane, name, ents, log))
+                else:
+                    deferred.append((name, ents, first_page))
+
+            # ilk denemede kurulamayanlari, digerleri kurulduktan sonra tekrar dene
+            for name, ents, first_page in deferred:
+                if pane is None:
+                    pane = self._repeater_pane()
+                if pane is not None and first_page is None:
+                    first_page = self._page_by_title(pane, ents[0]["caption"])
+                ui_wait(close_popups)
+                time.sleep(0.5)
+                if self._try_create(pane, first_page, name, ents, log):
+                    status.append(self._fill_group(pane, name, ents, log))
+                    continue
+                log(u"'%s' grubu olu\u015fturulamad\u0131; sekmeleri 'Grup / Sekme' ad\u0131yla a\u00e7\u0131ld\u0131 "
+                    u"(ilk sekme '%s' hari\u00e7). Ayr\u0131nt\u0131: ev klas\u00f6r\u00fcndeki "
+                    u"session_backup_group_dump.txt" % (name, ents[0]["caption"]))
+                for e in ents[1:]:
+                    self._send_one(e, u"%s / %s" % (name, e["caption"]))
+                status.append((name, (ents[0].get("group_color_name"), ents[0].get("group_color"),
+                                      len(ents), u"olu\u015fturulamad\u0131")))
+        finally:
+            ui_wait(close_popups)
+            self._nav_to(EXT_NAME)
+        return status
+
+    def _try_create(self, pane, first_page, name, ents, log):
+        if pane is None or first_page is None:
+            return False
+        for attempt in range(3):
+            if self._group_exists(pane, name) or self._in_group(pane, first_page, name):
+                return True
+            try:
+                if self._create_group(pane, first_page, name, ents[0].get("group_color"), log):
+                    return True
+            except Exception:
+                traceback.print_exc()
+            ui_wait(close_popups)
+            time.sleep(1.0)
+            print("[Session Backup] '%s' grubu deneme %d basarisiz" % (safe_ascii(name), attempt + 1))
+        return self._group_exists(pane, name) or self._in_group(pane, first_page, name)
+
+    def _fill_group(self, pane, name, ents, log):
+        added = 1
+        for e in ents[1:]:
+            n = self._pages(pane)
+            self._send_one(e, e["caption"])
+            page = self._new_tab_page(pane, n)
+            ok = False
+            if page is not None:
+                try:
+                    ok = self._add_to_group(pane, page, name)
+                except Exception:
+                    traceback.print_exc()
+                    ui_wait(close_popups)
+            if ok:
+                added += 1
+            else:
+                log(u"'%s' sekmesi '%s' grubuna eklenemedi." % (e["caption"], name))
+        return (name, (ents[0].get("group_color_name"), ents[0].get("group_color"), len(ents),
+                       u"olu\u015fturuldu (%d/%d sekme grupta)" % (added, len(ents))))
+
+    def _page_by_title(self, pane, title):
+        """Grupta olmayan, verilen adli son sekmenin sayfa bileseni."""
+        r = [None]
+
+        def find():
+            sc = scan_tabs(pane)
+            mem = group_members(sc)
+            for t in reversed(sc):
+                if not t["header"] and t["i"] not in mem and t["title"] == title:
+                    r[0] = pane.getComponentAt(t["i"])
+                    return
+        for _ in range(10):
+            ui_wait(find)
+            if r[0] is not None:
+                return r[0]
+            time.sleep(0.2)
+        return None
